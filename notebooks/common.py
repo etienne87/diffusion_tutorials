@@ -18,7 +18,9 @@ Contains:
 """
 
 import math
+from functools import wraps
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -27,6 +29,52 @@ from numpy.lib.stride_tricks import sliding_window_view
 from sklearn.datasets import make_swiss_roll
 from torch import nn
 from tqdm import tqdm
+
+
+def cuda_timing(every=1000):
+    """Report average call time, using CUDA events for CUDA tensor inputs."""
+    if every < 1:
+        raise ValueError("every must be >= 1")
+
+    def decorate(func):
+        call_count = 0
+        cpu_elapsed_ms = 0.0
+        cuda_events = []
+
+        @wraps(func)
+        def wrapper(*args, **kwargs):
+            nonlocal call_count, cpu_elapsed_ms
+
+            tensor = next(
+                (value for value in args + tuple(kwargs.values()) if isinstance(value, torch.Tensor)),
+                None,
+            )
+            if tensor is not None and tensor.device.type == "cuda":
+                start_event = torch.cuda.Event(enable_timing=True)
+                end_event = torch.cuda.Event(enable_timing=True)
+                start_event.record()
+                result = func(*args, **kwargs)
+                end_event.record()
+                cuda_events.append((start_event, end_event))
+            else:
+                start = perf_counter()
+                result = func(*args, **kwargs)
+                cpu_elapsed_ms += (perf_counter() - start) * 1000
+
+            call_count += 1
+            if call_count % every == 0:
+                if cuda_events:
+                    torch.cuda.synchronize()
+                    cpu_elapsed_ms += sum(start.elapsed_time(end) for start, end in cuda_events)
+                    cuda_events.clear()
+                print(f"{func.__name__}: {cpu_elapsed_ms / every:.3f} ms/call (last {every})")
+                cpu_elapsed_ms = 0.0
+
+            return result
+
+        return wrapper
+
+    return decorate
 
 
 def load_swiss_roll(n_samples=10000, noise=0.0):
@@ -151,26 +199,49 @@ class CondMLP(nn.Module):
     the Euler sampler — so sample_cfg works identically for both modes.
 
     Label index ``n_classes`` is the null token ∅ used for CFG dropout
-    and unlabeled training points.
+    and unlabeled training points. Set ``n_classes=None`` for an
+    unconditional model without label features.
+
+    Set ``use_time_embedding=False`` or ``time_dim=None`` to omit time
+    features from the input. In that case, ``forward`` does not require ``t``.
     """
 
     def __init__(self, num_in, hidden, n_classes, time_dim=32, cond_dim=32,
-                 n_residual=4,  x_prediction=False):
+                 n_residual=4, x_prediction=False, use_time_embedding=True):
         super().__init__()
         self.x_prediction   = x_prediction
         self.n_classes   = n_classes
         self.null_idx    = n_classes
-        self.time_embed  = SinusoidalTimeEmbedding(time_dim)
-        self.label_embed = nn.Embedding(n_classes + 1, cond_dim)
-        in_features = num_in + time_dim + cond_dim
+        self.time_embed  = (
+            SinusoidalTimeEmbedding(time_dim)
+            if use_time_embedding and time_dim is not None
+            else None
+        )
+        self.label_embed = nn.Embedding(n_classes + 1, cond_dim) if n_classes is not None else None
+        in_features = num_in
+        if self.time_embed is not None:
+            in_features += time_dim
+        if self.label_embed is not None:
+            in_features += cond_dim
         layers  = [nn.Linear(in_features, hidden), nn.GELU()]
         layers += [Residual(hidden) for _ in range(n_residual)]
         layers += [nn.GELU(), nn.Linear(hidden, num_in)]
         self.mlp = nn.Sequential(*layers)
 
-    def forward(self, z, t, y):
+    def forward(self, z, t=None, y=None):
         """Raw network output: v̂ (pred_type='v') or x̂ (pred_type='x')."""
-        o = self.mlp(torch.cat([z, self.time_embed(t), self.label_embed(y)], dim=1))
+        features = [z]
+        if self.time_embed is not None:
+            if t is None:
+                raise ValueError("t is required when time embedding is enabled")
+            features.append(self.time_embed(t))
+        if self.label_embed is not None:
+            if y is None:
+                raise ValueError("y is required when n_classes is set")
+            features.append(self.label_embed(y))
+        elif y is not None:
+            raise ValueError("y must be omitted when n_classes=None")
+        o = self.mlp(torch.cat(features, dim=1))
         if self.x_prediction:
             return (z - o) / t
         return o    
