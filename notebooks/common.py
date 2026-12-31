@@ -313,12 +313,15 @@ def _to_serializable(value):
     return str(value)
 
 
-def train(data, net, train_step, niter, lr, batch_size=1000, return_stats=False):
+def train(data, net, train_step, niter, lr, batch_size=1000, return_stats=False,
+          on_step=None):
     """Generic training loop.
 
     ``train_step(x, net, optimizer)`` may return:
     - loss
     - (loss, stats_dict)
+
+    ``on_step(step, batch, net)`` is called after each optimizer step when set.
     """
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
     net.to(device)
@@ -326,7 +329,7 @@ def train(data, net, train_step, niter, lr, batch_size=1000, return_stats=False)
     optim = torch.optim.AdamW(net.parameters(), lr=lr)
     losses = []
     stats_hist = [] if return_stats else None
-    for _ in (pbar := tqdm(range(niter), ncols=100)):
+    for step in (pbar := tqdm(range(niter), ncols=100)):
         idx = torch.randperm(len(data))[:batch_size]
         x = data[idx].contiguous()
         step_out = train_step(x, net, optim)
@@ -335,6 +338,8 @@ def train(data, net, train_step, niter, lr, batch_size=1000, return_stats=False)
         if return_stats:
             stats_hist.append({k: _to_serializable(v) for k, v in (stats or {}).items()})
         pbar.set_description(f"loss = {loss.item():06f}")
+        if on_step is not None:
+            on_step(step + 1, x, net)
     if return_stats:
         return losses, stats_hist
     return losses
@@ -360,7 +365,8 @@ def extract(a, t, x_shape):
 
 # ── Checkpoint helper ─────────────────────────────────────────────────────────
 def load_or_train(model, name, train_step, data, niter, lr, ckpt_dir,
-                  batch_size=1000, load=True, save=True, return_stats=False):
+                  batch_size=1000, load=True, save=True, return_stats=False,
+                  on_step=None):
     """Load model + smoothed losses from a checkpoint, or train and save.
 
     Args:
@@ -376,6 +382,8 @@ def load_or_train(model, name, train_step, data, niter, lr, ckpt_dir,
         save: if True after training, persist weights + losses to disk.
         return_stats: if True, also return per-iteration stats dictionaries
             emitted by ``train_step``.
+        on_step: optional callback ``(step, batch, model)`` invoked after each
+            optimizer step while training.
     Returns:
         losses: smoothed loss array of shape ``(niter,)``.
         stats (optional): list[dict], one entry per training iteration.
@@ -390,7 +398,8 @@ def load_or_train(model, name, train_step, data, niter, lr, ckpt_dir,
             return losses, payload.get("stats", [])
         return losses
     model.train()
-    train_out = train(data, model, train_step, niter, lr, batch_size, return_stats=return_stats)
+    train_out = train(data, model, train_step, niter, lr, batch_size,
+                      return_stats=return_stats, on_step=on_step)
     if return_stats:
         losses, stats = train_out
     else:
